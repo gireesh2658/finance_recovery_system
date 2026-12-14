@@ -18,7 +18,10 @@ import type { LLMBudgetTracker } from '../../evaluation/types';
  *   - API key is NEVER committed to source control
  */
 
-export class OpenRouterReasonerProvider implements ReasonerProvider {
+import type { IDiagnosisProvider } from './diagnosis';
+import type { IPlannerProvider } from './planner/types';
+
+export class OpenRouterReasonerProvider implements ReasonerProvider, IDiagnosisProvider, IPlannerProvider {
   private client: OpenAI;
   private model: string;
   private timeoutMs: number;
@@ -117,6 +120,82 @@ export class OpenRouterReasonerProvider implements ReasonerProvider {
     }
 
     throw new Error(lastProviderError!);
+  }
+
+  async diagnose(prompt: string, _tracker?: LLMBudgetTracker): Promise<{ rawJson: unknown, model: string, latencyMs: number }> {
+    const startTime = Date.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      // NOTE: OpenRouter does not always respect system roles well depending on the model, 
+      // so we place the entire prompt in the user message for diagnosis to ensure strict adherence.
+      const response = await this.client.chat.completions.create({
+        model: this.model,
+        messages: [
+          { role: 'user', content: prompt }
+        ],
+        temperature: 0.0,
+        response_format: { type: 'json_object' }
+      }, {
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      const messageContent = response.choices[0]?.message?.content;
+      
+      if (!messageContent) {
+        throw new Error('PROVIDER_MALFORMED_OUTPUT: No content returned');
+      }
+
+      return {
+        rawJson: JSON.parse(messageContent),
+        model: this.model,
+        latencyMs: Date.now() - startTime
+      };
+      
+    } catch (error: any) {
+      clearTimeout(timeoutId);
+      throw new Error(this.normalizeError(error));
+    }
+  }
+
+  async plan(prompt: string): Promise<{ rawJson: unknown, model: string, latencyMs: number }> {
+    const startTime = Date.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      const response = await this.client.chat.completions.create({
+        model: this.model,
+        messages: [
+          { role: 'user', content: prompt }
+        ],
+        temperature: 0.0,
+        response_format: { type: 'json_object' }
+      }, {
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      const messageContent = response.choices[0]?.message?.content;
+      
+      if (!messageContent) {
+        throw new Error('PROVIDER_MALFORMED_OUTPUT: No content returned');
+      }
+
+      return {
+        rawJson: JSON.parse(messageContent),
+        model: this.model,
+        latencyMs: Date.now() - startTime
+      };
+      
+    } catch (error: any) {
+      clearTimeout(timeoutId);
+      throw new Error(this.normalizeError(error));
+    }
   }
 
   async probe(): Promise<ProviderProbeResult> {

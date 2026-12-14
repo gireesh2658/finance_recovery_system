@@ -1,34 +1,48 @@
 import express from 'express';
 import cors from 'cors';
+import { PrismaClient } from '@prisma/client';
 import { config } from './config';
-import { healthRoutes } from './routes';
+import { healthRoutes, createAuthRoutes, createOpsRoutes } from './routes';
+import webhookRoutes from './routes/webhooks';
 import { errorBoundary } from './middleware';
 
-/**
- * Express application setup.
- *
- * Middleware execution order (per backend-dev-guidelines):
- * 1. Body parsing
- * 2. CORS
- * 3. Routes
- * 4. Error boundary (LAST)
- */
-const app = express();
+export function createApp(prismaClient?: PrismaClient) {
+  const prisma = prismaClient ?? new PrismaClient();
+  const app = express();
 
-// ── Body Parsing ──
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+  // ── Webhooks (Must bypass global JSON parser for raw signature verification) ──
+  app.use(`${config.server.apiPrefix}/webhooks`, webhookRoutes);
 
-// ── CORS ──
-app.use(cors({
-  origin: config.cors.origin,
-  credentials: true,
-}));
+  // ── Body Parsing ──
+  app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
 
-// ── Routes ──
-app.use(config.server.apiPrefix, healthRoutes);
+  // ── CORS ──
+  const allowedOrigins = config.cors.origin
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!allowedOrigins.includes('http://localhost:3001')) {
+    allowedOrigins.push('http://localhost:3001');
+  }
 
-// ── Error Boundary (must be registered AFTER routes) ──
-app.use(errorBoundary);
+  app.use(
+    cors({
+      origin: allowedOrigins,
+      credentials: true,
+    })
+  );
 
+  // ── Routes ──
+  app.use(config.server.apiPrefix, healthRoutes);
+  app.use(`${config.server.apiPrefix}/auth`, createAuthRoutes(prisma));
+  app.use(`${config.server.apiPrefix}/ops`, createOpsRoutes(prisma));
+
+  // ── Error Boundary (must be registered AFTER routes) ──
+  app.use(errorBoundary);
+
+  return app;
+}
+
+const app = createApp();
 export { app };

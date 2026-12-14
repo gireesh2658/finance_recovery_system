@@ -14,6 +14,8 @@ out/
 # Database
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 
 # Prisma
 # Note: Migrations ARE tracked in version control.
@@ -24,13 +26,15 @@ apps/api/*.json
 !apps/api/tsconfig.json
 !apps/api/prisma/schema.json
 !apps/api/src/seed/groundTruth.json
+apps/api/src/evaluation/unseen/unseen-labels.json
 apps/api/*.txt
 
-# IDE
+# IDE & Scratch
 .vscode/
 .idea/
 .agents/
 scratch/
+apps/api/scratch/
 *.swp
 *.swo
 

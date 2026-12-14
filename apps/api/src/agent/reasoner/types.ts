@@ -17,6 +17,18 @@ export const ReasonerOutputSchema = z.object({
 
 export type ReasonerOutput = z.infer<typeof ReasonerOutputSchema>;
 
+export const DiagnosisResultSchema = z.object({
+  diagnosisCategory: z.string().min(1),
+  confidence: z.number().min(0.0).max(1.0),
+  supportingEvidence: z.array(z.string()).describe("Array of observationId strings"),
+  contradictions: z.string().optional(),
+  missingEvidence: z.string().optional(),
+  uncertainty: z.string().optional(),
+  explanation: z.string().min(1)
+});
+
+export type DiagnosisResult = z.infer<typeof DiagnosisResultSchema>;
+
 export interface SanitizedCaseContext {
   caseId: string;
   payment: {
@@ -69,6 +81,15 @@ export interface ReasonerProvider {
    * Does not consume evaluation budget, does not retry.
    */
   probe(): Promise<ProviderProbeResult>;
+}
+
+export interface DiagnosisResultWrapper {
+  success: boolean;
+  data?: DiagnosisResult;
+  error?: string;
+  model: string;
+  promptVersion: string;
+  latencyMs: number;
 }
 
 export interface ReasonerResult {

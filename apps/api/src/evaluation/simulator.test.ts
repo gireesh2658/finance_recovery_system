@@ -20,6 +20,7 @@ describe('CustomerBehaviorSimulator - 44D Hardening', () => {
     await prisma.auditEvent.deleteMany();
     await prisma.agentDecision.deleteMany();
     await prisma.recoveryAttempt.deleteMany();
+    await prisma.evidenceEvent.deleteMany();
     await prisma.recoveryCase.deleteMany();
     await prisma.payment.deleteMany();
     await prisma.customer.deleteMany();

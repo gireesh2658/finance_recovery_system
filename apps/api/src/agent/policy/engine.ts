@@ -1,5 +1,4 @@
 import {
-  SupportedActionsEnum,
   type PolicyEvaluationContext,
   type PolicyDecision,
   type MaxRetriesCondition,
@@ -7,6 +6,7 @@ import {
   type CooldownCondition,
   type AmountLimitCondition
 } from './types';
+import { SafetyGuard } from './safety-guard';
 
 function createDeny(action: string, reason: string, escalation: boolean = false, contextDetails: Partial<PolicyDecision> = {}): PolicyDecision {
   return {
@@ -33,16 +33,16 @@ export function evaluateActionPolicy(context: PolicyEvaluationContext): PolicyDe
   };
 
   // 1. Validate action
-  const parsedAction = SupportedActionsEnum.safeParse(requestedAction);
-  if (!parsedAction.success) {
-    return createDeny(requestedAction, 'Unknown or unsupported action requested.', false);
+  const invalidActionReason = SafetyGuard.checkInvalidAction(requestedAction);
+  if (invalidActionReason) {
+    return createDeny(requestedAction, invalidActionReason, false);
   }
-  const validAction = parsedAction.data;
+  const validAction = requestedAction;
 
   // 2. Validate case state
-  const terminalStates = ['RECOVERED', 'ESCALATED', 'ABANDONED', 'CLOSED'];
-  if (terminalStates.includes(caseState.status) || terminalStates.includes(caseState.finalOutcome)) {
-    return createDeny(validAction, `Case is already in a terminal state: ${caseState.status} / ${caseState.finalOutcome}.`, false);
+  const terminalReason = SafetyGuard.checkTerminalState(validAction, caseState.status, caseState.finalOutcome);
+  if (terminalReason) {
+    return createDeny(validAction, terminalReason, false);
   }
 
   // Filter and sort policies by priority (descending)
@@ -68,10 +68,11 @@ export function evaluateActionPolicy(context: PolicyEvaluationContext): PolicyDe
       switch (policy.ruleType) {
         case 'AMOUNT_LIMIT': {
           const limitCond = conditions as AmountLimitCondition;
-          if (paymentInfo.amount > limitCond.maxAmountPaise) {
+          const reason = SafetyGuard.checkAmountLimit(validAction, paymentInfo.amount, limitCond);
+          if (reason) {
+            passed = false;
+            denyReason = reason;
             if (validAction !== limitCond.exceedAction && limitCond.exceedAction === 'ESCALATE_TO_HUMAN') {
-              passed = false;
-              denyReason = `Payment amount exceeds safe automated recovery limit. Escalation required.`;
               escalate = true;
             }
           }
@@ -91,14 +92,11 @@ export function evaluateActionPolicy(context: PolicyEvaluationContext): PolicyDe
 
         case 'MAX_RETRIES': {
           const retryCond = conditions as MaxRetriesCondition;
-          // Only applies to RETRY_PAYMENT
-          if (validAction === 'RETRY_PAYMENT') {
-            if (caseState.attemptCount < 0) {
-              passed = false;
-              denyReason = `Invalid negative attempt count state.`;
-            } else if (caseState.attemptCount >= retryCond.maxRetries) {
-              passed = false;
-              denyReason = `Global maximum retries (${retryCond.maxRetries}) reached.`;
+          const reason = SafetyGuard.checkMaxRetries(validAction, caseState.attemptCount, retryCond);
+          if (reason) {
+            passed = false;
+            denyReason = reason;
+            if (caseState.attemptCount >= retryCond.maxRetries) {
               escalate = true;
             }
           }
@@ -107,11 +105,16 @@ export function evaluateActionPolicy(context: PolicyEvaluationContext): PolicyDe
 
         case 'COOLDOWN': {
           const cooldownCond = conditions as CooldownCondition;
-          if (validAction === 'RETRY_PAYMENT' && paymentInfo.failureCode === cooldownCond.failureCode) {
-            if (caseState.nextRetryAfter && currentTimestampMs < new Date(caseState.nextRetryAfter).getTime()) {
-              passed = false;
-              denyReason = `Cooldown period has not elapsed. Next retry allowed after ${new Date(caseState.nextRetryAfter).toISOString()}.`;
-            }
+          const reason = SafetyGuard.checkCooldown(
+            validAction, 
+            paymentInfo.failureCode || 'UNKNOWN', 
+            caseState.nextRetryAfter, 
+            currentTimestampMs, 
+            cooldownCond
+          );
+          if (reason) {
+            passed = false;
+            denyReason = reason;
           }
           break;
         }

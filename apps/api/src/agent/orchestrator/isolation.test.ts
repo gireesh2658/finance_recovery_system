@@ -42,6 +42,14 @@ describe('STEP 45A: Orchestrator State-Isolation Regression Gate', () => {
       policy: { findMany: vi.fn().mockResolvedValue([{ ruleType: 'STANDARD_OPERATING_PROCEDURE', conditions: '{}', isActive: true, priority: 100 }]) },
       recoveryAttempt: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]), create: vi.fn() },
       auditEvent: { count: vi.fn().mockResolvedValue(0), create: vi.fn() },
+      evidenceEvent: { 
+        create: vi.fn().mockResolvedValue({}),
+        findMany: vi.fn().mockResolvedValue([]) 
+      },
+      agentDecision: { 
+        create: vi.fn().mockResolvedValue({}),
+        findMany: vi.fn().mockResolvedValue([]) 
+      },
       $transaction: vi.fn().mockImplementation(async (cb: any) => await cb(mockPrisma))
     };
 
@@ -125,6 +133,14 @@ describe('STEP 45A: Orchestrator State-Isolation Regression Gate', () => {
         create: vi.fn()
       },
       auditEvent: { count: vi.fn().mockResolvedValue(0), create: vi.fn() },
+      evidenceEvent: { 
+        create: vi.fn().mockResolvedValue({}),
+        findMany: vi.fn().mockResolvedValue([]) 
+      },
+      agentDecision: {
+        create: vi.fn().mockResolvedValue({}),
+        findMany: vi.fn().mockResolvedValue([])
+      },
       $transaction: vi.fn().mockImplementation(async (cb: any) => await cb(mockPrisma))
     };
 
@@ -191,7 +207,12 @@ describe('STEP 45A: Orchestrator State-Isolation Regression Gate', () => {
       },
       policy: { findMany: vi.fn().mockResolvedValue([{ ruleType: 'STANDARD_OPERATING_PROCEDURE', conditions: '{}', isActive: true, priority: 100 }]) },
       recoveryAttempt: { findUnique: vi.fn(), findMany: vi.fn().mockResolvedValue([]), create: vi.fn() },
-      auditEvent: { count: vi.fn().mockResolvedValue(0), create: vi.fn() }
+      auditEvent: { count: vi.fn().mockResolvedValue(0), create: vi.fn() },
+      evidenceEvent: { findMany: vi.fn().mockResolvedValue([]) },
+      agentDecision: {
+        create: vi.fn().mockResolvedValue({}),
+        findMany: vi.fn().mockResolvedValue([])
+      }
     };
 
     const mockState = { requestTransition: vi.fn().mockImplementation(async (_c, _from, to) => ({ success: true, nextState: to })) };

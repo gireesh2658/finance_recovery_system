@@ -63,11 +63,12 @@ function createMockContext(overrides: Partial<PolicyEvaluationContext> = {}): Po
       amount: 100000,
       failureCode: 'GENERIC_ERROR',
       status: 'FAILED',
+      method: 'UPI',
     },
     customerInfo: {
       riskTier: 'MEDIUM',
     },
-    policies: [...basePolicies],
+    policies: [...basePolicies] as any,
     currentTimestampMs: CURRENT_TIME,
     ...overrides,
   };
@@ -194,7 +195,7 @@ describe('Deterministic Policy Engine', () => {
       createdAt: new Date(),
     };
     const context = createMockContext({
-      policies: [...basePolicies, corruptedPolicy]
+      policies: [...basePolicies, corruptedPolicy] as any
     });
     const result = evaluateActionPolicy(context);
     expect(result.allowed).toBe(false);

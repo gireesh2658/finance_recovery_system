@@ -52,6 +52,11 @@ model Payment {
   attemptedAt     DateTime
   createdAt       DateTime      @default(now())
 
+  // --- Step 14: External Observation Revisions ---
+  latestObservationAt  DateTime?
+  latestObservationKey String? // Stores provider sequence/version only. NULL if none exists.
+  // -----------------------------------------------
+
   recoveryCase    RecoveryCase?
 
   @@index([customerId])
@@ -64,7 +69,7 @@ model RecoveryCase {
   payment             Payment            @relation(fields: [paymentId], references: [id], onDelete: Restrict)
   customerId          String
   customer            Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict)
-  status              String             @default("DETECTED") // DETECTED, DIAGNOSING, DIAGNOSED, STRATEGY_PENDING, POLICY_CHECK, POLICY_DENIED, ACTION_APPROVED, EXECUTING, VERIFYING, RETRY_PENDING, RECOVERED, ESCALATED, CLOSED
+  status              String             @default("DETECTED") // DETECTED, DIAGNOSING, DIAGNOSED, STRATEGY_PENDING, POLICY_CHECK, POLICY_DENIED, ACTION_APPROVED, EXECUTING, VERIFYING, REASSESSMENT_PENDING, RETRY_PENDING, RECOVERED, ESCALATED, CLOSED
   amountAtRisk        Int                // Stored in paise
   amountRecovered     Int                @default(0) // Stored in paise
   diagnosisCode       String?
@@ -73,6 +78,7 @@ model RecoveryCase {
   recommendedAction   String?            // Action type enum
   finalOutcome        String             @default("PENDING") // RECOVERED, ESCALATED, ABANDONED, CLOSED, PENDING
   attemptCount        Int                @default(0)
+  reassessmentCount   Int                @default(0)
   maxAttempts         Int                @default(3)
   nextRetryAfter      DateTime?          // Cooldown window limit
   priority            String             @default("MEDIUM") // LOW, MEDIUM, HIGH, CRITICAL
@@ -83,6 +89,7 @@ model RecoveryCase {
   attempts            RecoveryAttempt[]
   agentDecisions      AgentDecision[]
   auditEvents         AuditEvent[]
+  evidenceEvents      EvidenceEvent[]
 
   @@index([customerId])
   @@index([status])
@@ -113,10 +120,19 @@ model Policy {
   id          String   @id @default(cuid())
   name        String   @unique
   description String
-  ruleType    String   // MAX_RETRIES, COOLDOWN, AMOUNT_LIMIT, ALLOWED_ACTIONS, TIME_WINDOW
+  ruleType    String   // MAX_RETRIES, COOLDOWN, AMOUNT_LIMIT, ALLOWED_ACTIONS, TIME_WINDOW, DYNAMIC_BUSINESS_RULE
   conditions  String   // JSON string of rules
   isActive    Boolean  @default(true)
   priority    Int      @default(0)
+  
+  // --- New fields for dynamic policies (nullable for legacy compatibility) ---
+  version         String?
+  effectiveFrom   DateTime?
+  expiresAt       DateTime?
+  appliesToAction String?
+  effect          String?
+  // ---------------------------------------------------------------------------
+  
   createdAt   DateTime @default(now())
 
   @@index([isActive, priority])
@@ -152,4 +168,81 @@ model AuditEvent {
 
   @@index([caseId, createdAt])
   @@index([attemptId])
+}
+
+model EvidenceEvent {
+  id            String       @id @default(cuid())
+  caseId        String
+  recoveryCase  RecoveryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  sourceEventId String       // Deterministic idempotency key
+  source        String       // PAYMENT_GATEWAY, WEBHOOK
+  eventType     String       // charge.failed, charge.dispute
+  payload       String       // JSON: PersistedGatewayPayload (Secrets removed)
+  observedAt    DateTime?    // When the external system claims it happened
+  createdAt     DateTime     @default(now()) // When we ingested it
+
+  @@unique([caseId, sourceEventId]) // Mathematically guarantees idempotency
+  @@index([caseId, observedAt])
+}
+
+model ExternalEvent {
+  id                 String   @id @default(cuid())
+  provider           String
+  providerEventId    String
+  paymentId          String?
+  eventType          String
+  authorityClass     String?  // AUTHORITATIVE_SUCCESS, AUTHORITATIVE_FAILURE, INFORMATIONAL, or null for UNSUPPORTED
+  observedAt         DateTime
+  providerSequence   Int?
+  payloadFingerprint String
+  payload            String   // Sanitized JSON
+  createdAt          DateTime @default(now())
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+}
+
+model WebhookReconciliationRequest {
+  id              String   @id @default(cuid())
+  provider        String
+  providerEventId String
+  paymentId       String
+  status          String   @default("PENDING") // PENDING, IN_PROGRESS, COMPLETED, FAILED
+  claimedAt       DateTime?
+  completedAt     DateTime?
+  attemptCount    Int      @default(0)
+  lastError       String?
+  nextAttemptAt   DateTime?
+  leaseVersion    String?
+  createdAt       DateTime @default(now())
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+}
+
+model Operator {
+  id           String            @id @default(cuid())
+  email        String            @unique
+  name         String
+  passwordHash String
+  role         String            @default("REVIEWER") // ADMIN, REVIEWER
+  isActive     Boolean           @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  sessions     OperatorSession[]
+}
+
+model OperatorSession {
+  id         String    @id @default(cuid())
+  operatorId String
+  operator   Operator  @relation(fields: [operatorId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([operatorId])
+  @@index([expiresAt])
 }

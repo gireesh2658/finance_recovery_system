@@ -15,6 +15,7 @@ describe('Adversarial Concurrency & Crash-Safety Audit', () => {
     await prisma.auditEvent.deleteMany({});
     await prisma.agentDecision.deleteMany({});
     await prisma.recoveryAttempt.deleteMany({});
+    await prisma.evidenceEvent.deleteMany({});
     await prisma.recoveryCase.deleteMany({});
     await prisma.payment.deleteMany({});
     await prisma.customer.deleteMany({});
@@ -59,6 +60,7 @@ describe('Adversarial Concurrency & Crash-Safety Audit', () => {
     await prisma.auditEvent.deleteMany({});
     await prisma.agentDecision.deleteMany({});
     await prisma.recoveryAttempt.deleteMany({});
+    await prisma.evidenceEvent.deleteMany({});
     await prisma.recoveryCase.deleteMany({});
     await prisma.payment.deleteMany({});
     await prisma.customer.deleteMany({});
@@ -114,6 +116,10 @@ describe('Adversarial Concurrency & Crash-Safety Audit', () => {
     ]);
 
     const attempts = await prisma.recoveryAttempt.findMany({ where: { caseId } });
+    if (attempts.length !== 1) {
+      console.error('aError:', aError);
+      console.error('bError:', bError);
+    }
     expect(attempts.length).toBe(1);
     expect(gatewayCalls).toBe(1);
 

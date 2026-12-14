@@ -80,6 +80,14 @@ function createMocks(overrides?: {
           priority: 100
         }
       ])
+    },
+    evidenceEvent: {
+      create: vi.fn().mockResolvedValue({}),
+      findMany: vi.fn().mockResolvedValue([])
+    },
+    agentDecision: {
+      create: vi.fn().mockResolvedValue({}),
+      findMany: vi.fn().mockResolvedValue([])
     }
   };
 

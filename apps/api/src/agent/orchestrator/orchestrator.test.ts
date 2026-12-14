@@ -31,6 +31,7 @@ function createMocks() {
         }
       }),
       update: vi.fn(),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 })
     },
     policy: {
       findMany: vi.fn().mockResolvedValue([
@@ -41,7 +42,24 @@ function createMocks() {
           priority: 100
         }
       ])
-    }
+    },
+    evidenceEvent: {
+      create: vi.fn().mockResolvedValue({}),
+      findMany: vi.fn().mockResolvedValue([])
+    },
+    agentDecision: {
+      create: vi.fn().mockResolvedValue({}),
+      findMany: vi.fn().mockResolvedValue([])
+    },
+    recoveryAttempt: {
+      findMany: vi.fn().mockResolvedValue([]),
+      findUnique: vi.fn().mockResolvedValue(null)
+    },
+    auditEvent: {
+      create: vi.fn().mockResolvedValue({}),
+      count: vi.fn().mockResolvedValue(0)
+    },
+    $transaction: vi.fn().mockImplementation(async (cb: any) => await cb(prisma))
   } as unknown as PrismaClient;
 
   // State machine perfectly allows transitions requested
@@ -210,6 +228,98 @@ describe('Central Agent Orchestrator', () => {
 
     expect(result.finalState).toBe('ESCALATED');
     expect(result.failureReason).toContain('Policy Engine Error');
+  });
+
+  it('O. WAITING_FOR_CUSTOMER -> RECOVERED fast path (Real State Machine)', async () => {
+    const mocks = createMocks();
+    
+    // 1. Initial State = WAITING_FOR_CUSTOMER
+    (mocks.prisma.recoveryCase.findUnique as any).mockResolvedValue({
+      id: 'case_wait',
+      status: 'WAITING_FOR_CUSTOMER',
+      attemptCount: 1,
+      paymentId: 'pay_1',
+      payment: {
+        id: 'pay_1',
+        status: 'SUCCESS', // 2. Authoritative DB Payment = SUCCESS
+        amount: 1000
+      }
+    });
+
+    // 3. Use REAL StateMachineService instead of the mock
+    const { StateMachineService } = await import('../state/service');
+    const realStateService = new StateMachineService(mocks.prisma);
+    
+    // Spy on the real method without replacing its implementation to see what it returns
+    const spy = vi.spyOn(realStateService, 'requestTransition');
+
+    const orchestrator = new AgentOrchestrator(
+      mocks.prisma, realStateService, mocks.reasonerService, mocks.toolExecutor, mocks.verifier
+    );
+
+    // 4. Process the case
+    console.log('[DEBUG] O. WAITING_FOR_CUSTOMER -> RECOVERED starting...');
+    const result = await orchestrator.processCase('case_wait');
+    console.log('[DEBUG] O. WAITING_FOR_CUSTOMER -> RECOVERED result:', result);
+    console.log('[DEBUG] findUnique calls:', (mocks.prisma.recoveryCase.findUnique as any).mock.calls);
+    console.log('[DEBUG] findUnique returned:', await mocks.prisma.recoveryCase.findUnique({ where: { id: 'test' } }));
+    console.log('[DEBUG] requestTransition results:', spy.mock.results);
+
+    // 5. Verify outcomes
+    // - orchestrator detects SUCCESS and transitions
+    expect(result.finalState).toBe('RECOVERED');
+    expect(result.recoveryResult).toBe('SUCCESS');
+    
+    // - no LLM diagnosis invoked
+    expect(mocks.reasonerService.executeReasoning).not.toHaveBeenCalled();
+    
+    // - no recovery tool executed
+    expect(mocks.toolExecutor.generatePaymentLink).not.toHaveBeenCalled();
+    expect(mocks.toolExecutor.retryPayment).not.toHaveBeenCalled();
+
+    // Verify real state machine transition was recorded in the mock DB
+    expect(mocks.prisma.recoveryCase.updateMany).toHaveBeenCalledWith({
+      where: { id: 'case_wait', status: 'WAITING_FOR_CUSTOMER' },
+      data: expect.objectContaining({ status: 'RECOVERED' })
+    });
+  });
+
+  it('P. WAITING_FOR_CUSTOMER -> remains waiting when payment is not SUCCESS', async () => {
+    const mocks = createMocks();
+    
+    // 1. Initial State = WAITING_FOR_CUSTOMER
+    (mocks.prisma.recoveryCase.findUnique as any).mockResolvedValue({
+      id: 'case_wait_2',
+      status: 'WAITING_FOR_CUSTOMER',
+      attemptCount: 1,
+      paymentId: 'pay_2',
+      payment: {
+        id: 'pay_2',
+        status: 'FAILED', // 2. Authoritative DB Payment = FAILED
+        amount: 1000
+      }
+    });
+
+    const { StateMachineService } = await import('../state/service');
+    const realStateService = new StateMachineService(mocks.prisma);
+
+    const orchestrator = new AgentOrchestrator(
+      mocks.prisma, realStateService, mocks.reasonerService, mocks.toolExecutor, mocks.verifier
+    );
+
+    const result = await orchestrator.processCase('case_wait_2');
+
+    // Should break the loop and remain WAITING_FOR_CUSTOMER
+    expect(result.finalState).toBe('WAITING_FOR_CUSTOMER');
+    expect(result.recoveryResult).toBe('WAITING');
+    
+    // No autonomous actions
+    expect(mocks.reasonerService.executeReasoning).not.toHaveBeenCalled();
+    expect(mocks.toolExecutor.generatePaymentLink).not.toHaveBeenCalled();
+    expect(mocks.toolExecutor.retryPayment).not.toHaveBeenCalled();
+    
+    // No state transition recorded (remains the same)
+    expect(mocks.prisma.recoveryCase.update).not.toHaveBeenCalled();
   });
 
 });

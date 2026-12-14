@@ -10,10 +10,11 @@ export const RecoveryCaseStatusEnum = z.enum([
   'ACTION_APPROVED',
   'EXECUTING',
   'VERIFYING',
+  'REASSESSMENT_PENDING',
+  'WAITING_FOR_CUSTOMER',
   'RETRY_PENDING',
   'RECOVERED',
   'ESCALATED',
-  'WAITING_FOR_CUSTOMER',
   'CLOSED',
 ]);
 export type RecoveryCaseStatus = z.infer<typeof RecoveryCaseStatusEnum>;

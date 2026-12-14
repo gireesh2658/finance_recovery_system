@@ -1,3 +1,3 @@
-// Repositories layer — Prisma data access
-// Repositories will be added in subsequent phases.
-// Per backend-dev-guidelines: repositories encapsulate queries, handle transactions, expose intent-based methods.
+export { OperatorRepository, toSafeOperator, type SafeOperatorDTO } from './OperatorRepository';
+export { RecoveryCaseRepository } from './RecoveryCaseRepository';
+export { PolicyRepository } from './PolicyRepository';

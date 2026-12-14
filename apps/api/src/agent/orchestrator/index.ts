@@ -8,6 +8,14 @@ import type { RecoveryCaseStatus } from '../state/types';
 import type { ActionType, PolicyEvaluationContext } from '../policy/types';
 import type { SanitizedCaseContext, ReasonerOutput } from '../reasoner/types';
 import { LLMBudgetTracker } from '../../evaluation/types';
+import { EvidenceCollector } from '../evidence/collector';
+import { EvidenceTimelineService } from '../evidence/timeline';
+import { DiagnosisReasoner } from '../reasoner/diagnosis';
+import { RecoveryPlanningReasoner } from '../reasoner/planner/index';
+import { OpenRouterReasonerProvider } from '../reasoner/openrouter-provider';
+import { AuthorizationService } from '../authorization/service';
+import { getAuthorizationMode } from '../../config/authorization';
+import { ORCHESTRATION_CONFIG } from '../../config/orchestration';
 
 export class AgentOrchestrator {
   private prisma: PrismaClient;
@@ -40,8 +48,17 @@ export class AgentOrchestrator {
     const policyDecisions: Array<{ action: string; allowed: boolean; reason: string }> = [];
     
     // Initial fetch to get state
-    let cCase = await this.prisma.recoveryCase.findUnique({ where: { id: caseId } });
+    let cCase = await this.prisma.recoveryCase.findUnique({ 
+      where: { id: caseId },
+      include: { payment: true }
+    });
     if (!cCase) throw new Error(`Case ${caseId} not found`);
+
+    // Ensure foundational evidence is collected securely before processing
+    if (cCase.payment) {
+      const collector = new EvidenceCollector(this.prisma);
+      await collector.collectInitialGatewayEvidence(cCase.id, cCase.payment);
+    }
 
     let currentState = cCase.status as RecoveryCaseStatus;
     const initialState = currentState;
@@ -51,6 +68,7 @@ export class AgentOrchestrator {
     let failureReason: string | undefined;
     let reasonerSuccess = false;
     let _latestToolResult: any = null;
+    let finalDiagnosis: any = null;
 
     // Helper to safely transition state via the strict state machine service
     const advance = async (nextState: RecoveryCaseStatus, reason: string, payload?: { amountRecovered?: number }): Promise<boolean> => {
@@ -71,12 +89,14 @@ export class AgentOrchestrator {
     };
 
     // Main orchestration loop
-    while (!['RECOVERED', 'ESCALATED', 'CLOSED', 'WAITING_FOR_CUSTOMER'].includes(currentState)) {
+    while (!['RECOVERED', 'ESCALATED', 'CLOSED'].includes(currentState)) {
       // Emergency circuit breaker for the loop itself
       if (transitions >= 25) {
         failureReason = 'Orchestration loop runaway detected';
         break;
       }
+
+      console.log(`[processCase loop] caseId: ${caseId}, state: ${currentState}`);
 
       switch (currentState) {
         case 'DETECTED': {
@@ -141,6 +161,46 @@ export class AgentOrchestrator {
             standardOperatingProcedures: parsedSOP,
           };
 
+          // --- TRUE AI DIAGNOSIS ---
+          // This executes the evidence-based diagnostic capability without altering
+          // the downstream policy/execution logic (yet).
+          const timelineService = new EvidenceTimelineService(this.prisma);
+          const evidenceContext = await timelineService.buildReasoningContext(caseId, fullData as any);
+          
+          try {
+            const diagProvider = new OpenRouterReasonerProvider();
+            const diagReasoner = new DiagnosisReasoner(diagProvider, this.prisma);
+            const diagResult = await diagReasoner.executeDiagnosis(caseId, evidenceContext, tracker);
+            if (!diagResult.success) {
+              console.warn(`[AgentOrchestrator] True Diagnosis failed for case ${caseId}: ${diagResult.error}`);
+            } else {
+              finalDiagnosis = diagResult.data;
+            }
+          } catch (e: any) {
+            console.warn(`[AgentOrchestrator] True Diagnosis threw an error for case ${caseId}: ${e.message}`);
+          }
+          // --- END TRUE AI DIAGNOSIS ---
+
+          // --- AI RECOVERY PLANNER ---
+          if (finalDiagnosis) {
+            try {
+              const capabilities = ['RETRY_PAYMENT', 'SEND_PAYMENT_LINK', 'NOTIFY_CUSTOMER', 'ESCALATE_TO_HUMAN'];
+              const history = await this.prisma.recoveryAttempt.findMany({
+                where: { caseId },
+                orderBy: { attemptNumber: 'asc' }
+              });
+              const plannerProvider = new OpenRouterReasonerProvider();
+              const plannerReasoner = new RecoveryPlanningReasoner(plannerProvider, this.prisma);
+              const plannerResult = await plannerReasoner.executePlanning(caseId, evidenceContext, finalDiagnosis, history, capabilities, tracker);
+              if (!plannerResult.success) {
+                console.warn(`[AgentOrchestrator] Recovery Planner failed for case ${caseId}: ${plannerResult.error}`);
+              }
+            } catch (e: any) {
+              console.warn(`[AgentOrchestrator] Recovery Planner threw an error for case ${caseId}: ${e.message}`);
+            }
+          }
+          // --- END AI RECOVERY PLANNER ---
+
           const aiResult = await this.reasonerService.executeReasoning(context, `att_${Date.now()}`, tracker);
           
           if (aiResult.success && aiResult.data) {
@@ -196,14 +256,17 @@ export class AgentOrchestrator {
             currentTimestampMs: Date.now()
           };
 
-          // Deterministic Policy Evaluation
-          let policyDecision;
+          const mode = getAuthorizationMode();
+
+          // -------------------------------------------------------------
+          // 1. LEGACY EVALUATION (Always runs for comparison or authority)
+          // -------------------------------------------------------------
+          let policyDecision = { allowed: false, reason: 'Failed closed', requiredEscalation: false };
+          let legacyError: Error | null = null;
           try {
             policyDecision = evaluateActionPolicy(evalContext);
           } catch (e: any) {
-            failureReason = `Policy Engine Error: ${e.message}`;
-            await advance('POLICY_DENIED', 'Policy Engine failed closed');
-            break;
+            legacyError = e;
           }
 
           policyDecisions.push({
@@ -212,11 +275,151 @@ export class AgentOrchestrator {
             reason: policyDecision.reason
           });
 
-          if (policyDecision.allowed) {
-            // Push it back to the front so EXECUTING knows what to do
+          // -------------------------------------------------------------
+          // 2. NEW AUTHORIZATION SERVICE (Always runs for comparison or authority)
+          // -------------------------------------------------------------
+          let newAuthResult: any = null;
+          let newAuthError: Error | null = null;
+          const dynamicEvalTime = new Date();
+          try {
+            const authRequest = {
+              caseId: caseId,
+              proposedAction: actionToEvaluate, // EXACT SAME ACTION legacy evaluates
+              diagnosis: {
+                category: finalDiagnosis?.diagnosisCategory ?? 'UNKNOWN',
+                source: 'AI_INFERENCE' as const
+              },
+              caseState: {
+                status: fullData!.status,
+                attemptCount: fullData!.attemptCount,
+                nextRetryAfter: fullData!.nextRetryAfter
+              },
+              paymentState: {
+                amount: fullData!.payment!.amount,
+                method: fullData!.payment!.method,
+                status: fullData!.payment!.status
+              },
+              customerState: {
+                riskTier: fullData!.payment!.customer.riskTier
+              },
+              evaluationTimeMs: dynamicEvalTime.getTime()
+            };
+
+            newAuthResult = AuthorizationService.authorize(authRequest, policies);
+          } catch (e: any) {
+            newAuthError = e;
+          }
+
+          // -------------------------------------------------------------
+          // 3. SHADOW COMPARISON & AUDITING (Both SHADOW and NEW mode)
+          // -------------------------------------------------------------
+          if (newAuthResult) {
+            let mismatchCategory = undefined;
+            if (newAuthResult.businessPolicyResult.conflictsDetected) {
+               mismatchCategory = 'AUTHORIZATION_ERROR';
+            } else if (newAuthResult.outcome === 'ALLOW' && !policyDecision.allowed) {
+               mismatchCategory = 'EXPECTED_BUSINESS_DIFFERENCE'; 
+            } else if (newAuthResult.outcome !== 'ALLOW' && policyDecision.allowed) {
+               if (!newAuthResult.safetyResult.allowed) {
+                  mismatchCategory = 'SAFETY_DIFFERENCE';
+               } else {
+                  mismatchCategory = 'EXPECTED_BUSINESS_DIFFERENCE';
+               }
+            } else {
+               const legacyOutcome = policyDecision.requiredEscalation ? 'ESCALATE' : (policyDecision.allowed ? 'ALLOW' : 'DENY');
+               if (newAuthResult.outcome === legacyOutcome) {
+                  mismatchCategory = 'EXACT_MATCH';
+               } else {
+                  mismatchCategory = 'EXPECTED_BUSINESS_DIFFERENCE';
+               }
+            }
+
+            try {
+              await this.prisma.auditEvent.create({
+                data: {
+                  caseId,
+                  eventType: 'AUTHORIZATION_SHADOW_COMPARISON',
+                  actor: 'AUTHORIZATION_SERVICE',
+                  details: JSON.stringify({
+                    mode,
+                    proposedAction: actionToEvaluate,
+                    legacyAllowed: policyDecision.allowed,
+                    newAuthorized: newAuthResult.authorized,
+                    newOutcome: newAuthResult.outcome,
+                    mismatchCategory,
+                    businessResult: newAuthResult.businessPolicyResult,
+                    safetyResult: newAuthResult.safetyResult,
+                    evaluationTime: dynamicEvalTime.toISOString()
+                  })
+                }
+              });
+            } catch (auditErr) {
+              // Ignore audit error to not interrupt execution
+            }
+          } else {
+            try {
+              await this.prisma.auditEvent.create({
+                data: {
+                  caseId,
+                  eventType: 'AUTHORIZATION_SHADOW_COMPARISON',
+                  actor: 'AUTHORIZATION_SERVICE',
+                  details: JSON.stringify({
+                    mode,
+                    proposedAction: actionToEvaluate,
+                    legacyAllowed: policyDecision.allowed,
+                    mismatchCategory: 'SHADOW_EVALUATION_ERROR',
+                    error: newAuthError?.message
+                  })
+                }
+              });
+            } catch (auditErr) {
+              // Ignore
+            }
+          }
+
+          // -------------------------------------------------------------
+          // 4. DETERMINE AUTHORITATIVE OUTCOME based on Mode
+          // -------------------------------------------------------------
+          let authoritativeOutcome: 'ALLOW' | 'DENY' | 'ESCALATE' = 'DENY';
+          let authoritativeError: string | null = null;
+
+          if (mode === 'NEW') {
+            if (newAuthError) {
+              // NEW mode MUST fail closed, does not silently fall back to legacy.
+              authoritativeError = `Authorization Service Error: ${newAuthError.message}`;
+              authoritativeOutcome = 'DENY';
+            } else {
+              authoritativeOutcome = newAuthResult.outcome;
+            }
+          } else {
+            // LEGACY or SHADOW Mode
+            if (legacyError) {
+              authoritativeError = `Policy Engine Error: ${legacyError.message}`;
+              authoritativeOutcome = 'DENY';
+            } else {
+              if (policyDecision.requiredEscalation) authoritativeOutcome = 'ESCALATE';
+              else if (policyDecision.allowed) authoritativeOutcome = 'ALLOW';
+              else authoritativeOutcome = 'DENY';
+            }
+          }
+
+          if (authoritativeError) {
+             failureReason = authoritativeError;
+             await advance('POLICY_DENIED', authoritativeError);
+             break;
+          }
+
+          // -------------------------------------------------------------
+          // 5. EXECUTE STATE TRANSITION
+          // -------------------------------------------------------------
+          if (authoritativeOutcome === 'ALLOW') {
             fallbackAlternatives.unshift(actionToEvaluate);
             await advance('ACTION_APPROVED', `Policy approved action: ${actionToEvaluate}`);
+          } else if (authoritativeOutcome === 'ESCALATE') {
+            failureReason = `Policy escalated action: ${actionToEvaluate}`;
+            await advance('ESCALATED', failureReason);
           } else {
+            // DENY
             await advance('POLICY_DENIED', `Policy denied action: ${actionToEvaluate}`);
           }
           break;
@@ -316,10 +519,53 @@ export class AgentOrchestrator {
 
           try {
             const verifyResult = await this.verifier.verify(caseId, toolResult);
+
+            // 1. Evidence persistence (Append-Only with Idempotency)
+            let attemptId = '';
+            const resumedAttempt = await this.prisma.recoveryAttempt.findUnique({
+              where: {
+                caseId_attemptNumber: { caseId, attemptNumber: cCase.attemptCount }
+              }
+            });
+            if (resumedAttempt) attemptId = resumedAttempt.id;
+
+            if (attemptId) {
+              const sourceEventId = `verify_${attemptId}_${verifyResult.paymentStatus}`;
+              try {
+                await this.prisma.evidenceEvent.create({
+                  data: {
+                    caseId,
+                    sourceEventId,
+                    source: 'VERIFIER',
+                    eventType: 'VERIFICATION_COMPLETED',
+                    payload: JSON.stringify({
+                      actionVerified: toolResult.actionType,
+                      outcome: verifyResult.outcome,
+                      reason: verifyResult.reason,
+                      amountRecovered: verifyResult.amountRecovered,
+                      paymentStatus: verifyResult.paymentStatus,
+                      toolSuccess: toolResult.success
+                    }),
+                    observedAt: new Date()
+                  }
+                });
+              } catch (err: any) {
+                if (err.code === 'P2002') {
+                  // Duplicate observation. Verify it's the exact same identity and reuse.
+                  const existing = await this.prisma.evidenceEvent.findUnique({
+                    where: { caseId_sourceEventId: { caseId, sourceEventId } }
+                  });
+                  if (!existing) throw err;
+                } else {
+                  throw err;
+                }
+              }
+            }
+
             if (verifyResult.outcome === 'RECOVERED') {
               await advance('RECOVERED', 'Verification confirmed recovery', { amountRecovered: verifyResult.amountRecovered });
             } else if (verifyResult.outcome === 'RETRY') {
-              await advance('RETRY_PENDING', 'Verification requires retry');
+              await advance('REASSESSMENT_PENDING', 'Verification requires reassessment');
             } else if (verifyResult.outcome === 'WAITING') {
               await advance('WAITING_FOR_CUSTOMER', 'Verification is waiting for customer action');
             } else {
@@ -332,11 +578,62 @@ export class AgentOrchestrator {
           break;
         }
 
+        case 'REASSESSMENT_PENDING': {
+          // Terminal fast path check
+          const freshCase = await this.prisma.recoveryCase.findUnique({
+             where: { id: caseId },
+             include: { payment: true }
+          });
+          if (freshCase?.payment?.status === 'SUCCESS') {
+            await advance('RECOVERED', 'Authoritative state became SUCCESS before diagnosis');
+            break;
+          }
+
+          // Atomic CAS claim
+          const result = await this.prisma.recoveryCase.updateMany({
+            where: {
+              id: caseId,
+              status: 'REASSESSMENT_PENDING',
+              reassessmentCount: { lt: ORCHESTRATION_CONFIG.MAX_REASSESSMENTS }
+            },
+            data: {
+              status: 'DIAGNOSING',
+              reassessmentCount: { increment: 1 }
+            }
+          });
+
+          if (result.count === 1) {
+            // Successfully claimed
+            await advance('DIAGNOSING', 'Successfully claimed reassessment cycle');
+          } else {
+            // Failed to claim
+            const latestState = await this.prisma.recoveryCase.findUnique({ where: { id: caseId } });
+            if (latestState && latestState.status === 'REASSESSMENT_PENDING' && latestState.reassessmentCount >= ORCHESTRATION_CONFIG.MAX_REASSESSMENTS) {
+              await advance('ESCALATED', 'Maximum reassessment cycles reached');
+            } else {
+               // Someone else claimed it or it went terminal
+               break; // Force break out of the loop
+            }
+          }
+          break;
+        }
+
+        case 'WAITING_FOR_CUSTOMER': {
+          // Terminal fast path check
+          const freshCase = await this.prisma.recoveryCase.findUnique({
+             where: { id: caseId },
+             include: { payment: true }
+          });
+          if (freshCase?.payment?.status === 'SUCCESS') {
+            await advance('RECOVERED', 'Authoritative state became SUCCESS while waiting');
+          } else {
+            // Wait for an external webhook to advance it to REASSESSMENT_PENDING or something else
+            break;
+          }
+          break;
+        }
+
         case 'RETRY_PENDING': {
-          // A retry clears the fallback stack so a fresh strategy can be reasoned/policies evaluated?
-          // The prompt says: "RETRY_PENDING -> STRATEGY_PENDING. The next strategy must again pass through Reasoner/policy..."
-          // Since we already reasoned, do we just re-evaluate the primary action?
-          // For now, retry just loops back to strategy pending with the remaining alternatives
           await advance('STRATEGY_PENDING', 'Cycling retry back to strategy formulation');
           break;
         }

@@ -91,14 +91,22 @@ describe('Deterministic Outcome Verifier', () => {
     expect(result.reason).toContain('Inconsistency');
   });
 
-  it('G. Tool says failure + Payment.SUCCESS -> authoritative state examined (ESCALATE anomaly)', async () => {
-    const prisma = createMockPrisma({ payment: { id: 'pay_1', status: 'SUCCESS' } });
-    const verifier = new OutcomeVerifier(prisma);
-    const result = await verifier.verify('case_1', { ...baseToolResult, success: false, actionType: 'RETRY_PAYMENT' });
+  it('G. Tool says failure + Payment.SUCCESS -> authoritative state examined (RECOVERED external update)', async () => {
+    const caseId = 'case_1';
+    const toolResult: ToolResult = { success: false, paymentId: 'pay_1', actionType: 'RETRY_PAYMENT', caseId: 'case_1', outcome: 'FAILED', message: 'failed', executionDurationMs: 100, metadata: {} };
+    
+    const mockPrisma = createMockPrisma({
+      id: caseId,
+      payment: { id: 'pay_1', status: 'SUCCESS', amount: 1500 }
+    });
+    const verifier = new OutcomeVerifier(mockPrisma);
 
-    // Payment is SUCCESS, but tool failed. The system correctly isolates this as an anomaly requiring review.
-    expect(result.outcome).toBe('ESCALATE');
-    expect(result.reason).toContain('Inconsistency');
+    const result = await verifier.verify(caseId, toolResult);
+
+    // Payment is SUCCESS, but tool failed. The system correctly isolates this as an external update.
+    expect(result.outcome).toBe('RECOVERED');
+    expect(result.reason).toContain('Payment is SUCCESS despite tool reporting failure (external update).');
+    expect(result.amountRecovered).toBe(1500);
   });
 
   it('H/I. Missing case or payment -> safe failure', async () => {

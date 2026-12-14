@@ -1,14 +1,14 @@
 import { PrismaClient } from '@prisma/client';
 import type { ToolInput, ToolResult } from './types';
-
-// Deterministic mock duration
-const SIMULATED_DURATION = 150; 
+import { GatewayExecutionAdapter, GatewayExecutionContext, SimulatedGatewayAdapter } from './gateway-adapter';
 
 export class RecoveryToolExecutor {
   private prisma: PrismaClient;
+  private gateway: GatewayExecutionAdapter;
 
-  constructor(prisma: PrismaClient) {
+  constructor(prisma: PrismaClient, gateway?: GatewayExecutionAdapter) {
     this.prisma = prisma;
+    this.gateway = gateway ?? new SimulatedGatewayAdapter();
   }
 
   /**
@@ -149,6 +149,23 @@ export class RecoveryToolExecutor {
     return result;
   }
 
+  private async buildContext(attemptId: string, paymentId: string): Promise<GatewayExecutionContext> {
+    const payment = await this.prisma.payment.findUnique({
+      where: { id: paymentId },
+      include: { customer: true },
+    });
+    if (!payment) throw new Error(`Payment ${paymentId} not found`);
+    return {
+      attemptId,
+      paymentExternalId: payment.externalId,
+      failureCode: payment.failureCode,
+      currency: payment.currency,
+      customerName: payment.customer?.name ?? 'Customer',
+      customerEmail: payment.customer?.email ?? '',
+      customerPhone: payment.customer?.phone ?? null,
+    };
+  }
+
   /**
    * 1. retryPayment
    */
@@ -156,43 +173,8 @@ export class RecoveryToolExecutor {
     if (input.actionType !== 'RETRY_PAYMENT') throw new Error('Invalid action type');
 
     return this.executeIdempotent(input, async (attemptId) => {
-      const payment = await this.prisma.payment.findUnique({ where: { id: input.paymentId } });
-      const failureCode = payment!.failureCode;
-
-      let isSuccess = false;
-      let outcome = 'FAILED';
-      let message = 'Retry declined by simulated bank.';
-      let paymentStatusUpdate: string | undefined = undefined;
-
-      if (failureCode === 'NETWORK_TIMEOUT' || failureCode === 'GATEWAY_ERROR') {
-        isSuccess = true;
-      } else if (failureCode === 'INSUFFICIENT_FUNDS') {
-        isSuccess = false;
-        message = 'Simulated response: Insufficient funds remain.';
-      } else {
-        isSuccess = false;
-      }
-
-      if (isSuccess) {
-        outcome = 'SUCCESS';
-        message = 'Retry successful. Payment captured.';
-        paymentStatusUpdate = 'SUCCESS';
-      }
-
-      return {
-        result: {
-          success: isSuccess,
-          actionType: 'RETRY_PAYMENT',
-          caseId: input.caseId,
-          paymentId: input.paymentId,
-          outcome,
-          referenceId: `txn_sim_${input.paymentId}_${attemptId}`, // Deterministic external ID
-          message,
-          executionDurationMs: SIMULATED_DURATION,
-          metadata: { simulated: true, originalFailure: failureCode }
-        },
-        paymentStatusUpdate
-      };
+      const ctx = await this.buildContext(attemptId, input.paymentId);
+      return this.gateway.retryPayment(input, ctx);
     });
   }
 
@@ -203,19 +185,8 @@ export class RecoveryToolExecutor {
     if (input.actionType !== 'SEND_PAYMENT_LINK') throw new Error('Invalid action type');
 
     return this.executeIdempotent(input, async (attemptId) => {
-      return {
-        result: {
-          success: true,
-          actionType: 'SEND_PAYMENT_LINK',
-          caseId: input.caseId,
-          paymentId: input.paymentId,
-          outcome: 'LINK_GENERATED',
-          referenceId: `plink_sim_${input.paymentId}_${attemptId}`,
-          message: 'Payment link generated successfully.',
-          executionDurationMs: SIMULATED_DURATION,
-          metadata: { linkUrl: `https://sim.pay/link/${input.paymentId}` }
-        }
-      };
+      const ctx = await this.buildContext(attemptId, input.paymentId);
+      return this.gateway.generatePaymentLink(input, ctx);
     });
   }
 
@@ -226,19 +197,8 @@ export class RecoveryToolExecutor {
     if (input.actionType !== 'NOTIFY_CUSTOMER') throw new Error('Invalid action type');
 
     return this.executeIdempotent(input, async (attemptId) => {
-      return {
-        result: {
-          success: true,
-          actionType: 'NOTIFY_CUSTOMER',
-          caseId: input.caseId,
-          paymentId: input.paymentId,
-          outcome: 'NOTIFIED',
-          referenceId: `msg_sim_${input.customerId}_${attemptId}`,
-          message: 'Customer simulated notification sent.',
-          executionDurationMs: SIMULATED_DURATION,
-          metadata: { channel: 'EMAIL' }
-        }
-      };
+      const ctx = await this.buildContext(attemptId, input.paymentId);
+      return this.gateway.notifyCustomer(input, ctx);
     });
   }
 
@@ -249,19 +209,8 @@ export class RecoveryToolExecutor {
     if (input.actionType !== 'ESCALATE_TO_HUMAN') throw new Error('Invalid action type');
 
     return this.executeIdempotent(input, async (attemptId) => {
-      return {
-        result: {
-          success: true,
-          actionType: 'ESCALATE_TO_HUMAN',
-          caseId: input.caseId,
-          paymentId: input.paymentId,
-          outcome: 'ESCALATED',
-          referenceId: `ticket_sim_${input.caseId}_${attemptId}`,
-          message: 'Case escalated to human review queue.',
-          executionDurationMs: SIMULATED_DURATION,
-          metadata: { queue: 'TIER_2_SUPPORT' }
-        }
-      };
+      const ctx = await this.buildContext(attemptId, input.paymentId);
+      return this.gateway.escalateToHuman(input, ctx);
     });
   }
 }

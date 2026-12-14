@@ -9,7 +9,10 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/",
     "prisma:generate": "prisma generate",
+    "prisma:pg:generate": "prisma generate --schema=prisma/schema.postgres.prisma",
+    "prisma:pg:push": "prisma db push --schema=prisma/schema.postgres.prisma",
     "db:seed": "tsx src/seed/index.ts",
+    "seed:operators": "tsx src/seed/seed-operators.ts",
     "ai:smoke": "tsx src/agent/reasoner/smoke.ts",
     "eval:real": "tsx src/evaluation/run-real-eval.ts"
   },
@@ -28,7 +31,9 @@
     "@types/cors": "^2.8.18",
     "@types/express": "^5.0.2",
     "@types/node": "^20",
+    "@types/supertest": "^7.2.1",
     "prisma": "^6.10.1",
+    "supertest": "^7.2.2",
     "tsx": "^4.20.3",
     "typescript": "^5",
     "vitest": "^4.1.11"

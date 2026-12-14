@@ -1,0 +1,230 @@
+// Prisma schema for AI Revenue Recovery Agent (Production PostgreSQL)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Customer {
+  id             String         @id @default(cuid())
+  externalId     String         @unique
+  name           String
+  email          String
+  phone          String?
+  riskTier       String         @default("MEDIUM") // LOW, MEDIUM, HIGH
+  totalPayments  Int            @default(0)
+  failedPayments Int            @default(0)
+  createdAt      DateTime       @default(now())
+
+  payments       Payment[]
+  recoveryCases  RecoveryCase[]
+
+  @@index([email])
+}
+
+model Payment {
+  id                   String        @id @default(cuid())
+  externalId           String        @unique
+  customerId           String
+  customer             Customer      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  amount               Int           // Stored in paise
+  currency             String        @default("INR")
+  status               String        @default("PENDING") // SUCCESS, FAILED, PENDING
+  method               String        // CARD, UPI, NETBANKING, WALLET
+  failureCode          String?
+  failureReason        String?
+  gatewayResponse      String?
+  attemptedAt          DateTime
+  createdAt            DateTime      @default(now())
+  latestObservationAt  DateTime?
+  latestObservationKey String?
+
+  recoveryCase         RecoveryCase?
+
+  @@index([customerId])
+  @@index([status])
+}
+
+model RecoveryCase {
+  id                  String            @id @default(cuid())
+  paymentId           String            @unique
+  payment             Payment           @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  customerId          String
+  customer            Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  status              String            @default("DETECTED")
+  amountAtRisk        Int               // Stored in paise
+  amountRecovered     Int               @default(0)
+  diagnosisCode       String?
+  diagnosisSummary    String?
+  diagnosisConfidence Float?
+  recommendedAction   String?
+  finalOutcome        String            @default("PENDING")
+  attemptCount        Int               @default(0)
+  reassessmentCount   Int               @default(0)
+  maxAttempts         Int               @default(3)
+  nextRetryAfter      DateTime?
+  priority            String            @default("MEDIUM")
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  resolvedAt          DateTime?
+
+  attempts            RecoveryAttempt[]
+  agentDecisions      AgentDecision[]
+  auditEvents         AuditEvent[]
+  evidenceEvents      EvidenceEvent[]
+
+  @@index([customerId])
+  @@index([status])
+  @@index([priority])
+}
+
+model RecoveryAttempt {
+  id                  String       @id @default(cuid())
+  caseId              String
+  recoveryCase        RecoveryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  attemptNumber       Int
+  actionType          String
+  actionInput         String
+  actionOutput        String?
+  status              String       @default("PENDING")
+  policyCheckPassed   Boolean      @default(false)
+  policyCheckDetails  String?
+  executionDurationMs Int?
+  createdAt           DateTime     @default(now())
+
+  auditEvents         AuditEvent[]
+
+  @@unique([caseId, attemptNumber])
+  @@index([caseId])
+}
+
+model Policy {
+  id              String    @id @default(cuid())
+  name            String    @unique
+  description     String
+  ruleType        String
+  conditions      String
+  isActive        Boolean   @default(true)
+  priority        Int       @default(0)
+  version         String?
+  effectiveFrom   DateTime?
+  expiresAt       DateTime?
+  appliesToAction String?
+  effect          String?
+  createdAt       DateTime  @default(now())
+
+  @@index([isActive, priority])
+}
+
+model AgentDecision {
+  id           String       @id @default(cuid())
+  caseId       String
+  recoveryCase RecoveryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  step         String
+  inputContext String
+  decision     String
+  rationale    String
+  confidence   Float?
+  modelUsed    String?
+  tokenCount   Int?
+  durationMs   Int
+  createdAt    DateTime     @default(now())
+
+  @@index([caseId])
+}
+
+model AuditEvent {
+  id           String           @id @default(cuid())
+  caseId       String?
+  recoveryCase RecoveryCase?    @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  attemptId    String?
+  attempt      RecoveryAttempt? @relation(fields: [attemptId], references: [id], onDelete: Restrict)
+  eventType    String
+  actor        String
+  details      String
+  createdAt    DateTime         @default(now())
+
+  @@index([caseId, createdAt])
+  @@index([attemptId])
+}
+
+model EvidenceEvent {
+  id            String       @id @default(cuid())
+  caseId        String
+  recoveryCase  RecoveryCase @relation(fields: [caseId], references: [id], onDelete: Restrict)
+  sourceEventId String
+  source        String
+  eventType     String
+  payload       String
+  observedAt    DateTime?
+  createdAt     DateTime     @default(now())
+
+  @@unique([caseId, sourceEventId])
+  @@index([caseId, observedAt])
+}
+
+model ExternalEvent {
+  id                 String   @id @default(cuid())
+  provider           String
+  providerEventId    String
+  paymentId          String?
+  eventType          String
+  authorityClass     String?
+  observedAt         DateTime
+  providerSequence   Int?
+  payloadFingerprint String
+  payload            String
+  createdAt          DateTime @default(now())
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+}
+
+model WebhookReconciliationRequest {
+  id              String    @id @default(cuid())
+  provider        String
+  providerEventId String
+  paymentId       String
+  status          String    @default("PENDING")
+  claimedAt       DateTime?
+  completedAt     DateTime?
+  attemptCount    Int       @default(0)
+  lastError       String?
+  nextAttemptAt   DateTime?
+  leaseVersion    String?
+  createdAt       DateTime  @default(now())
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+}
+
+model Operator {
+  id           String            @id @default(cuid())
+  email        String            @unique
+  name         String
+  passwordHash String
+  role         String            @default("REVIEWER") // ADMIN, REVIEWER
+  isActive     Boolean           @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  sessions     OperatorSession[]
+}
+
+model OperatorSession {
+  id         String    @id @default(cuid())
+  operatorId String
+  operator   Operator  @relation(fields: [operatorId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([operatorId])
+  @@index([expiresAt])
+}

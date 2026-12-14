@@ -119,4 +119,22 @@ describe('Deterministic Agent State Machine', () => {
     expect(r1).toEqual(r2);
   });
 
+  it('Y. WAITING_FOR_CUSTOMER → RECOVERED is allowed', () => {
+    expect(transition(mockContext('WAITING_FOR_CUSTOMER', 'RECOVERED')).success).toBe(true);
+  });
+
+  it('Z. WAITING_FOR_CUSTOMER → REASSESSMENT_PENDING is still allowed', () => {
+    expect(transition(mockContext('WAITING_FOR_CUSTOMER', 'REASSESSMENT_PENDING')).success).toBe(true);
+  });
+
+  it('AA. WAITING_FOR_CUSTOMER → DIAGNOSING remains forbidden', () => {
+    expect(transition(mockContext('WAITING_FOR_CUSTOMER', 'DIAGNOSING')).success).toBe(false);
+  });
+
+  it('AB. RECOVERED → any autonomous state remains forbidden', () => {
+    expect(transition(mockContext('RECOVERED', 'DIAGNOSING')).success).toBe(false);
+    expect(transition(mockContext('RECOVERED', 'EXECUTING')).success).toBe(false);
+    expect(transition(mockContext('RECOVERED', 'REASSESSMENT_PENDING')).success).toBe(false);
+  });
+
 });

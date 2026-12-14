@@ -55,10 +55,10 @@ export class OutcomeVerifier implements VerifierBoundary {
       case 'RETRY_PAYMENT':
         if (payment.status === 'SUCCESS') {
           if (!toolResult.success) {
-            // Contradiction: Tool says failed, but Payment is SUCCESS.
-            // This is an anomaly that requires human review.
-            output.outcome = 'ESCALATE';
-            output.reason = 'Inconsistency: Tool reported failure but Payment is SUCCESS.';
+            // Tool failed, but Payment is now SUCCESS (likely due to external webhook)
+            output.outcome = 'RECOVERED';
+            output.reason = 'Payment is SUCCESS despite tool reporting failure (external update).';
+            output.amountRecovered = payment.amount;
           } else {
             // Valid recovery
             output.outcome = 'RECOVERED';
